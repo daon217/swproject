@@ -3,12 +3,24 @@ import { api, isMockApi } from '../shared/api';
 import { getAuthToken } from '../shared/auth';
 import type { Message, PanelRoute, TabState } from '../shared/messages';
 import { safeHttpUrl } from '../shared/format';
-import { captureRule, shouldCapture } from '../shared/pageFilter';
+import { captureRule, sameUrl, shouldCapture } from '../shared/pageFilter';
 import { isAiFallbackEnabled, isRecommendEnabled } from '../shared/recommendSetting';
 import { KEYS } from '../shared/storage';
 import type { PageScan } from '../shared/pageProduct';
 import type { Analysis } from '../shared/types';
 import { debugEnabled, dlog } from '../shared/debug';
+import {
+  endVisionSession,
+  getVisionStatus,
+  initVisionSession,
+  MAX_FRAMES,
+  refreshesResult,
+  sendVisionFrame,
+  STATUS_POLL_MS,
+  STATUS_WAIT_MS,
+  VisionError,
+  wantsScrollFrames,
+} from '../shared/api/vision';
 
 if (debugEnabled) dlog('bg', '디버그 로그 켜짐', { api: import.meta.env.VITE_API_BASE_URL, mock: isMockApi });
 
@@ -85,7 +97,7 @@ function emptyState(tabId: number, url: string, revision: number): TabState {
 async function resetForUrl(tabId: number, url: string): Promise<TabState> {
   const prev = await readState(tabId);
   const state = emptyState(tabId, url, (prev?.page_revision ?? 0) + 1);
-  if (prev && prev.url === url) state.page_session_id = prev.page_session_id;
+  if (prev && sameUrl(prev.url, url)) state.page_session_id = prev.page_session_id;
   await writeState(state);
   return state;
 }
@@ -117,6 +129,114 @@ async function captureTab(tab: chrome.tabs.Tab): Promise<Blob | null> {
   }
 }
 
+// ── 스크롤 중 Vision AI 직접 전송 ──────────────────────────────────────────
+// content script가 스크롤하는 동안 0.7초마다 'scrollFrame'을 보내면, 여기서 보이는 화면을 캡처해 Vision에 보낸다.
+// Vision 세션 id는 이 페이지의 page_session_id(백엔드 분석 요청과 같은 값). 페이지마다 init 한 번, frame 최대 25장.
+
+interface VisionStream {
+  sessionId: string;
+  url: string;
+  next: number;
+  inited: boolean;
+  ended: boolean;
+  busy: boolean;
+  failures: number;
+  /** 마지막으로 보낸 프레임(base64). 성분표를 찾으면 이 이미지로 백엔드 분석을 다시 받는다 */
+  lastImage: string | null;
+  lastFrameAt: number;
+  /** Vision 결과(status)를 확인하는 중인지 / 결과가 나왔는지 */
+  polling: boolean;
+  resolved: boolean;
+}
+const visionStreams = new Map<number, VisionStream>();
+
+/**
+ * 프레임은 접수(202)만 되고 Vision 분석은 나중에 끝난다. 마지막 프레임 뒤 20초까지 1초마다 GET /status로 확인한다.
+ * success + 성분이 나오면, 성분표가 찍힌 마지막 프레임으로 백엔드 분석을 다시 받아 알레르기 경고·추천을 갱신한다.
+ * (백엔드 분석 요청은 성분 목록을 받지 않으므로 이미지를 다시 보내 백엔드가 같은 성분표를 읽게 한다.)
+ */
+async function watchVisionResult(tabId: number, s: VisionStream) {
+  if (s.polling || s.resolved) return;
+  s.polling = true;
+  try {
+    while (visionStreams.get(tabId) === s && !s.resolved && Date.now() - s.lastFrameAt < STATUS_WAIT_MS) {
+      await new Promise((r) => setTimeout(r, STATUS_POLL_MS));
+      const v = await getVisionStatus(s.sessionId).catch(() => null);
+      if (!v || v.status === 'processing') continue;
+      s.resolved = s.ended = true;
+      dlog('vision', `Vision 결과: ${v.status}`, { category: v.product_category, ingredients: v.ingredients?.length ?? 0 });
+      if (!refreshesResult(v) || !s.lastImage) return;
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      const state = await readState(tabId);
+      if (!tab?.url || !state || !sameUrl(tab.url, s.url) || state.page_session_id !== s.sessionId) return;
+      dlog('vision', '스크롤 중 성분표 찾음 → 그 화면으로 다시 분석');
+      const image = await (await fetch(`data:image/jpeg;base64,${s.lastImage}`)).blob();
+      void analyze(tabId, tab.url, true, image);
+    }
+  } finally {
+    s.polling = false;
+  }
+}
+
+/** 이탈(다른 페이지로 이동 · 탭 닫기): 진행 중인 Vision 세션에 마지막 프레임(이미지 없음)을 보내 마감한다 */
+function leaveVisionStream(tabId: number, nextUrl?: string) {
+  const s = visionStreams.get(tabId);
+  if (!s || (nextUrl !== undefined && sameUrl(s.url, nextUrl))) return;
+  visionStreams.delete(tabId);
+  s.resolved = true; // 결과 확인·재분석도 멈춘다
+  if (!s.inited || s.ended) return;
+  s.ended = true;
+  dlog('vision', '페이지 이탈 → Vision 세션 마감(is_last_frame)', { session: s.sessionId, frames: s.next });
+  void endVisionSession(s.sessionId, s.next).catch(() => undefined);
+}
+
+/** 스크롤 프레임 한 장을 캡처해 보낸다. 반환값: 이 페이지에서 더 보낼지(false면 content가 멈춘다) */
+async function streamFrame(tab: chrome.tabs.Tab): Promise<boolean> {
+  const tabId = tab.id!;
+  if (!tab.active) return true; // 활성 탭만 캡처할 수 있다. 돌아와 다시 스크롤하면 이어서 보낸다
+  const state = await readState(tabId);
+  if (!state || !sameUrl(state.url, tab.url) || !wantsScrollFrames(state)) return true;
+  let s = visionStreams.get(tabId);
+  if (!s || s.sessionId !== state.page_session_id || !sameUrl(s.url, tab.url)) {
+    s = { sessionId: state.page_session_id, url: tab.url!, next: 0, inited: false, ended: false, busy: false, failures: 0, lastImage: null, lastFrameAt: 0, polling: false, resolved: false };
+    visionStreams.set(tabId, s);
+  }
+  if (s.ended || s.next >= MAX_FRAMES) return false;
+  if (s.busy) return true; // 앞 프레임을 아직 보내는 중이면 이번 차례는 건너뛴다(쌓아 두지 않는다)
+  s.busy = true;
+  try {
+    const dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 80 }).catch(() => null);
+    if (!dataUrl) return true;
+    const image = dataUrl.slice(dataUrl.indexOf(',') + 1);
+    if (!s.inited) {
+      const scan = await readPageScan(tabId);
+      const init = await initVisionSession({ session_id: s.sessionId, product_name: scan?.product?.name, price: scan?.product?.price, first_frame_image: image });
+      s.inited = true;
+      // 일반 상품처럼 Vision이 시작하자마자 세션을 끝내면 프레임을 보내지 않는다.
+      if (init.status && init.status !== 'processing') s.ended = true;
+    }
+    if (!s.ended) {
+      const frame_index = s.next++;
+      const is_last_frame = frame_index === MAX_FRAMES - 1;
+      dlog('vision', `스크롤 프레임 ${frame_index + 1}/${MAX_FRAMES} 전송`, { session: s.sessionId });
+      const res = await sendVisionFrame({ session_id: s.sessionId, frame_index, image, is_last_frame });
+      if (is_last_frame || (res.status && res.status !== 'processing')) s.ended = true;
+      s.lastImage = image;
+      s.lastFrameAt = Date.now();
+      void watchVisionResult(tabId, s);
+    }
+    s.failures = 0;
+  } catch (e) {
+    // 세션이 만료됐으면(404) 다음 차례에 다시 시작한다. Vision이 계속 응답하지 않으면 이 페이지에서는 멈춘다.
+    if (e instanceof VisionError && e.status === 404) s.inited = false;
+    if (++s.failures >= 3) s.ended = true;
+    dlog('vision', 'Vision 전송 실패', { error: String(e), failures: s.failures });
+  } finally {
+    s.busy = false;
+  }
+  return !s.ended && s.next < MAX_FRAMES;
+}
+
 /** 진행 중인 분석이 더 이상 유효하지 않은 이유. 유효하면 null */
 async function staleReason(tabId: number, state: TabState): Promise<string | null> {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -124,7 +244,7 @@ async function staleReason(tabId: number, state: TabState): Promise<string | nul
   if (!(await isRecommendEnabled())) return '상품 추천 스위치 꺼짐';
   if (owners.has(state) && owners.get(state) !== await getAuthToken()) return '로그인 계정 변경';
   if (!tab) return '탭 닫힘';
-  if (tab.url !== state.url) return `탭 URL 변경 → ${tab.url}`;
+  if (!sameUrl(tab.url, state.url)) return `탭 URL 변경 → ${tab.url}`;
   if (latest?.page_revision !== state.page_revision) return `새 분석 시작됨(rev ${latest?.page_revision} ≠ ${state.page_revision})`;
   return null;
 }
@@ -142,7 +262,7 @@ const inflight = new Map<number, string>();
 const recommendedTabs = new Map<number, { initialUrl: string; settledUrl: string | null; openedAt: number }>();
 
 function isSameRecommendedNavigation(entry: { initialUrl: string; settledUrl: string | null; openedAt: number }, url: string): boolean {
-  if (url === entry.initialUrl || url === entry.settledUrl) return true;
+  if (sameUrl(url, entry.initialUrl) || sameUrl(url, entry.settledUrl)) return true;
   // 클릭 직후(8초 이내) 리다이렉트·정규화 쿼리 파라미터가 붙는 경우는 같은 추천 상품 이동으로 본다.
   if (Date.now() - entry.openedAt < 8000) {
     entry.settledUrl = url;
@@ -156,8 +276,9 @@ function isSameRecommendedNavigation(entry: { initialUrl: string; settledUrl: st
  * 그대로 두면 분석을 여러 번 접수하고 앞의 것을 취소한다. 취소된 분석도 Vision 처리는 계속돼
  * 실제 분석이 밀리고 시간 초과(OCR_FAILED)로 실패한다.
  * force: 다시 시도·로그인/설정 변경처럼 결과를 새로 받아야 할 때.
+ * image: 새로 캡처하지 않고 이 화면으로 분석한다(스크롤 중 성분표를 찾은 프레임).
  */
-async function analyze(tabId: number, url: string, force = false) {
+async function analyze(tabId: number, url: string, force = false, image?: Blob) {
   if (force) {
     recommendedTabs.delete(tabId);
   } else {
@@ -165,29 +286,29 @@ async function analyze(tabId: number, url: string, force = false) {
     if (recEntry) {
       if (isSameRecommendedNavigation(recEntry, url)) {
         const prev = await readState(tabId);
-        if (prev && prev.url !== url) await writeState({ ...prev, url });
+        if (prev && !sameUrl(prev.url, url)) await writeState({ ...prev, url });
         return dlog('analyze', '건너뜀: 추천 상품 클릭으로 이동한 페이지라 자동 재분석 안 함', { tabId, url });
       }
       recommendedTabs.delete(tabId);
     }
-    if (inflight.get(tabId) === url) return dlog('analyze', '건너뜀: 같은 페이지 분석 진행 중', { tabId, url });
+    if (sameUrl(inflight.get(tabId), url)) return dlog('analyze', '건너뜀: 같은 페이지 분석 진행 중', { tabId, url });
     const prev = await readState(tabId);
     // 진행 중 여부는 메모리(inflight)로만 본다. 서비스 워커가 내려가 'analyzing'이 남아도 다시 분석할 수 있게.
-    if (prev?.url === url && prev.status === 'done') {
+    if (sameUrl(prev?.url, url) && prev?.status === 'done') {
       return dlog('analyze', '건너뜀: 같은 페이지 결과 재사용', { tabId, url });
     }
   }
   inflight.set(tabId, url);
   try {
-    await runAnalyze(tabId, url);
+    await runAnalyze(tabId, url, image);
   } finally {
-    if (inflight.get(tabId) === url) inflight.delete(tabId);
+    if (sameUrl(inflight.get(tabId), url)) inflight.delete(tabId);
   }
 }
 
-async function runAnalyze(tabId: number, url: string) {
+async function runAnalyze(tabId: number, url: string, preset?: Blob) {
   const tab = await chrome.tabs.get(tabId).catch(() => null);
-  if (!tab || tab.url !== url) return;
+  if (!tab || !sameUrl(tab.url, url)) return;
   const token = await getAuthToken();
   const state = await resetForUrl(tabId, url);
   owners.set(state, token);
@@ -199,11 +320,11 @@ async function runAnalyze(tabId: number, url: string) {
   if (!rule) return skip('상품 페이지 아님(pageFilter)'); // 상품 페이지가 아니면 'none' 상태(E01 빈 화면)
 
   // 로그인하지 않아도 분석한다(서버가 기기별 비회원 키로 기본 설정 추천). 회원 전용은 개인 설정·기록뿐이다.
-  if (!tab.active) return skip('비활성 탭'); // 비활성 탭은 활성화될 때 다시 시도
-  // 쇼핑몰이 아닌 사이트는 페이지에 상품 표시가 있을 때만 캡처한다(학습포털 등 제외).
-  if (rule === 'needs-signal' && !(await confirmProductSignal(tabId))) return skip('상품 신호 없음');
+  if (!tab.active && !preset) return skip('비활성 탭'); // 비활성 탭은 활성화될 때 다시 시도
+  // 쇼핑몰이 아닌 사이트는 페이지에 상품 표시가 있을 때만 캡처한다(학습포털 등 제외). 이미 성분표를 찾은 프레임이 있으면 생략.
+  if (!preset && rule === 'needs-signal' && !(await confirmProductSignal(tabId))) return skip('상품 신호 없음');
   if (await isStale(tabId, state)) return skip('탭/URL 변경됨');
-  const image = await captureTab(tab);
+  const image = preset ?? (await captureTab(tab));
   dlog('analyze', image ? '③ 화면 캡처 완료' : '③ 화면 캡처 실패 — URL을 보내지 않으므로 분석 중단', image);
   if (!image) {
     if (!(await isStale(tabId, state))) await writeState({ ...state, status: 'error', error: '화면을 캡처하지 못했어요. 다시 시도해 주세요.' }, token);
@@ -295,6 +416,7 @@ async function reanalyzeActive() {
 }
 
 chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (info.url) leaveVisionStream(tabId, info.url); // 다른 페이지로 이동하면 진행 중인 스크롤 세션을 마감
   if (info.url || (info.status === 'complete' && tab.url)) {
     dlog('event', `tabs.onUpdated ${info.url ? 'URL 변경' : '로드 완료'}`, { tabId, url: tab.url });
     schedule(tabId, tab.url!, info.url ? '(URL 변경)' : '(로드 완료)');
@@ -306,7 +428,7 @@ chrome.tabs.onActivated.addListener(async ({ tabId }) => {
   if (!tab?.url) return;
   const state = await readState(tabId);
   // 활성화 시점에 결과가 없거나 다른 URL이면 다시 분석한다.
-  if (!state || state.url !== tab.url || (state.status === 'none' && shouldCapture(tab.url))) {
+  if (!state || !sameUrl(state.url, tab.url) || (state.status === 'none' && shouldCapture(tab.url))) {
     dlog('event', 'tabs.onActivated → 결과 없음/다른 URL이라 재분석', { tabId, url: tab.url, prev: state?.status ?? null });
     schedule(tabId, tab.url, '(탭 전환)');
   } else {
@@ -319,6 +441,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
   dlog('event', 'tabs.onRemoved → 탭 상태 삭제', { tabId });
   clearTimeout(timers.get(tabId));
   recommendedTabs.delete(tabId);
+  leaveVisionStream(tabId);
   void chrome.storage.session.remove(tabKey(tabId));
 });
 
@@ -349,30 +472,25 @@ chrome.runtime.onMessage.addListener((raw: Message, sender, sendResponse) => {
     case 'getTabState': {
       const tabId = sender.tab?.id;
       if (tabId === undefined) return false;
-      readState(tabId).then((s) => sendResponse(s && s.url === sender.tab?.url ? s : null));
+      readState(tabId).then((s) => sendResponse(s && sameUrl(s.url, sender.tab?.url) ? s : null));
       return true;
     }
     case 'getActiveTabState': {
       activeTab().then(async (tab) => {
         if (tab?.id === undefined) return sendResponse(null);
         const s = await readState(tab.id);
-        sendResponse(s && s.url === tab.url ? s : emptyState(tab.id, tab.url ?? '', 0));
+        sendResponse(s && sameUrl(s.url, tab.url) ? s : emptyState(tab.id, tab.url ?? '', 0));
       });
       return true;
     }
     case 'reanalyze':
       void reanalyzeActive();
       return false;
-    case 'scrollCapture': {
+    case 'scrollFrame': {
       const tab = sender.tab;
-      if (tab?.id !== undefined && tab.url) {
-        void readState(tab.id).then((s) => {
-          if (!s || s.url !== tab.url || s.status !== 'done') return;
-          if (s.analysis?.ingredient_status && s.analysis.ingredient_status !== 'not_found') return;
-          void analyze(tab.id!, tab.url!, true);
-        });
-      }
-      return false;
+      if (tab?.id === undefined || !tab.url) return false;
+      void streamFrame(tab).then((more) => sendResponse({ more }));
+      return true;
     }
     case 'retry': {
       const p = raw.tabId !== undefined ? chrome.tabs.get(raw.tabId) : activeTab();

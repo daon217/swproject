@@ -3,16 +3,21 @@ from __future__ import annotations
 
 import logging
 import re
+from collections import Counter
 
-from .allergens import assess
+from .allergens import assess, focus_query
 from .contracts import Candidate
 from .contracts import Pick, RecommendationResult, SafetyVerdict, UserProfile
 from .embedders import document_text
+from .food_types import food_type, same_kind, type_search_terms
+from .product_types import product_same_kind, product_search_terms, product_type
 from .ports import CatalogRepository, Embedder, Ranker, VectorIndex
 from .rankers import RuleRanker
 from .used_check import AVAILABLE, ListingChecker, verify_used
 
 log = logging.getLogger(__name__)
+MIN_PICKS = 5  # 식품·일반 상품 추천을 최소 이만큼 보여준다 (후보가 모자라면 그만큼만)
+MAX_SAME_NAME = 2  # 채울 때 보고 있는 상품과 이름이 겹치는 상품(같은 상품 다른 용량)은 이만큼까지 먼저
 
 # 단독으로 상품을 매칭하면 안 되지만, 핵심 품목과 함께 일치할 때 우선순위를 높여줄 선호 수식어('무가당 땅콩버터', '제로 초콜릿', '볶은 메밀' 등).
 _PREF_MODIFIERS = {
@@ -201,16 +206,22 @@ class Recommender:
         return len(products)
 
     def recommend(self, profile: UserProfile, query: str, top_k: int = 5,
-                  candidate_limit: int = 30, min_score: float = 0.0, score_margin: float = 0.0) -> RecommendationResult:
+                  candidate_limit: int = 30, min_score: float = 0.0, score_margin: float = 0.0,
+                  domain: str | None = None) -> RecommendationResult:
         """min_score: 이보다 덜 비슷한 후보는 버린다(코사인 유사도). 0이면 끔.
         score_margin: 가장 비슷한 후보보다 이만큼 이상 낮으면 버린다(0이면 끔). 진짜 비슷한 상품이 있는데(예: 0.86)
         중고라 빠지면 남은 무관 상품(0.54)이 고정 기준점만 넘어 추천되던 문제를 막는다.
         검색어가 비어 있으면 추천하지 않는다 — 예전에는 '추천'이라는 말로 검색해 아무 상품이나 기본처럼 보여줬다."""
         notes: list[str] = []
-        text = " ".join(x for x in (query.strip() if query else "", profile.preferences) if x)
+        original = query
+        # 알레르기 단어는 검색에서 빼고 나머지에 집중 (새우 알레르기 + '새우튀김' -> '튀김' 대체품). 안전 판정은 아래 assess 가 그대로 함.
+        query, removed = focus_query(query or "", profile.allergens)
+        if removed:
+            notes.append(f"{'·'.join(dict.fromkeys(removed))} 알레르기: '{original}' 대신 '{query or '-'}' 중심으로 추천")
+        text = " ".join(x for x in (query.strip(), profile.preferences) if x)
         if not text:
             notes.append("검색어가 없어 추천하지 않음")
-            return RecommendationResult(profile.user_id, query, [], [], self.ranker.name, notes)
+            return RecommendationResult(profile.user_id, original, [], [], self.ranker.name, notes)
         cands = self.index.search(self.embedder.embed_query(text), candidate_limit)
         best = max((c.score for c in cands), default=0.0)
         cutoff = 0.0
@@ -224,6 +235,12 @@ class Recommender:
         # (식품은 긴 상세 설명까지 벡터에 들어가 '갈비탕'과 '[소반옥] 왕갈비탕'이 0.23점에 그치던 문제,
         #  노트북은 '에이수스 비보북'과 'ASUS TUF A14 노트북'의 벡터 점수가 0.20점에 그치던 문제)
         # compact_candidates(상위 12개)와 중고 상위 창에서 잘리지 않도록 최고 점수(best)로 후보 앞에 넣는다.
+        # 식품·일반 상품 모두 보고 있는 상품과 같은 품목만 추천한다 (food_types.py / product_types.py).
+        food = domain == "food"
+        typed = domain in ("food", "product")
+        # 품목은 원래 상품명으로 ('매일두유'에서 두유를 빼면 품목을 잃음)
+        query_kind = food_type(original or "") if food else product_type(original or "") if typed else None
+        kind_terms = type_search_terms if food else product_search_terms
         find = getattr(self.catalog, "name_matches", None)
         if find is not None:
             have = {c.product_id for c in cands}
@@ -233,6 +250,9 @@ class Recommender:
                 raw_matched = find(core_kws, 20, modifiers=mod_kws)
             except TypeError:
                 raw_matched = find(core_kws, 20)
+            if query_kind:
+                # 대체품(대두 알레르기면 아몬드·귀리 음료)은 벡터 상위 30개에 안 들 수 있어 품목 이름으로도 찾는다.
+                raw_matched = list(raw_matched) + list(find(list(kind_terms(query_kind)), 20))
             matched = list(dict.fromkeys(raw_matched))
             if matched:
                 extra_n = sum(1 for pid in matched if pid not in have)
@@ -243,18 +263,44 @@ class Recommender:
                 boosted = [Candidate(pid, round(boost + (len(matched) - idx) * 1e-4, 6)) for idx, pid in enumerate(matched)]
                 cands = boosted + [c for c in cands if c.product_id not in matched_set]
         products = self.catalog.get_many([c.product_id for c in cands])
+        if food and query_kind is None:
+            # 상품명에 품목 말이 없으면('해태제과 아이비, 58g, 2개') 이름이 겹치는 후보('해태 아이비 크래커 309g')의
+            # 품목을 빌린다. 안 그러면 '아이비'가 든 상품만 남아 다른 크래커가 전부 빠졌다.
+            words = name_keywords(query)
+            kinds = Counter(food_type(p.name, p.category) for p in products.values()
+                            if same_kind(None, p.name, p.category, words))
+            kinds.pop(None, None)
+            if kinds:
+                query_kind = kinds.most_common(1)[0][0]
+                notes.append(f"품목을 같은 이름 상품에서 추정: {query_kind}")
+                if find is not None:  # 같은 품목 다른 상품은 벡터 상위에 없을 수 있어 품목 이름으로도 찾는다
+                    have = {c.product_id for c in cands}
+                    extra = [pid for pid in dict.fromkeys(find(list(kind_terms(query_kind)), 20)) if pid not in have]
+                    cands = cands + [Candidate(pid, round(cutoff, 6)) for pid in extra]
+                    products.update(self.catalog.get_many(extra))
 
         safe, excluded = [], []
+        query_words = name_keywords(query) if food else []
+        # 품목 말이 없어 품목을 모르는 상품도 이름이 겹치면('해태제과 아이비 309g') 같은 상품으로 남긴다.
+        same_name = lambda p: food_type(p.name, p.category) is None and same_kind(None, p.name, p.category, query_words)
+        off_kind = 0
         for c in cands:
             p = products.get(c.product_id)
             if p is None:
                 notes.append(f"인덱스에만 있고 카탈로그에 없음: {c.product_id}")
+                continue
+            # 알레르기 검사로 비슷한 상품이 다 빠진 뒤 점수만 넘은 다른 품목(두유 -> 한우)이 남지 않게 먼저 거른다.
+            if food and not (same_kind(query_kind, p.name, p.category, query_words) or same_name(p)) or                     typed and not food and not product_same_kind(query_kind, p.name, p.category):
+                off_kind += 1
                 continue
             v = assess(p, profile)
             if v.safe:
                 safe.append((p, c.score))
             else:
                 excluded.append(v)
+        if off_kind:
+            unknown = "모름, 상품명 단어로 비교" if food else "모름, 액세서리만 제외"
+            notes.append(f"다른 품목 {off_kind}건 제외 (품목: {query_kind or unknown})")
 
         safe, sale_excluded = self._sale_filter(profile, safe, top_k, notes)
         excluded.extend(sale_excluded)
@@ -263,12 +309,44 @@ class Recommender:
         picks_raw: list[tuple[str, str]] = []
         if safe:
             try:
-                picks_raw = self.ranker.rank(profile, query, safe, top_k)
+                # LLM 에는 원래 상품명 + 대체품이라는 사실을 줘야 '새우튀김과 다르다'며 다른 튀김을 버리지 않음
+                rank_query = f"{original} ({'·'.join(dict.fromkeys(removed))} 없는 대체품)" if removed else query
+                picks_raw = self.ranker.rank(profile, rank_query, safe, top_k)
             except Exception as e:  # LLM 장애가 추천 전체를 막지 않도록
                 log.warning("ranker 실패, 규칙 순위로 대체: %s", e)
                 notes.append(f"{ranker_name} 실패 → 유사도 순으로 대체: {type(e).__name__}")
                 ranker_name = "rule-fallback"
                 picks_raw = RuleRanker().rank(profile, query, safe, top_k)
+            # 같은 품목 확인은 코드가 이미 했다. LLM은 '요청과 똑같은 것'만 고르는 경향이 있어(아이비 크래커 페이지에서
+            # 아이비 1개만), LLM 이 고른 것을 앞에 두고 MIN_PICKS 개까지 같은 품목 안에서 유사도 순으로 채운다.
+            safe_ids = {p.product_id for p, _ in safe}
+            chosen = list(dict.fromkeys(pid for pid, _ in picks_raw if pid in safe_ids))
+            want = min(MIN_PICKS, top_k, len(safe))
+            if typed and len(chosen) < want:
+                if chosen:
+                    notes.append(f"{ranker_name} {len(chosen)}개 + 같은 품목 유사도 순으로 {want}개까지 채움")
+                else:
+                    notes.append(f"{ranker_name}가 고른 후보 없음 → 같은 품목 안에서 유사도 순")
+                    ranker_name = "rule-fallback"
+                # 이름이 겹치는 같은 상품(아이비 309g·270g…)이 점수가 높아 다 차지하지 않게 MAX_SAME_NAME 개까지만 먼저 넣고,
+                # 다른 상품(슈가·통밀 크래커)을 채운 뒤에도 모자라면 나머지를 넣는다.
+                by_id = {p.product_id: p for p, _ in safe}
+                # '크래커' 같은 품목 말은 모든 크래커가 공유하므로 '같은 상품' 판단에서 뺀다
+                kind_of = food_type if food else product_type
+                words = [w for w in name_keywords(query) if kind_of(w) is None]
+                same = lambda pid: same_kind(None, by_id[pid].name, None, words)
+                n_same = sum(1 for pid in chosen if same(pid))
+                fill, later = [], []
+                for pid, _ in RuleRanker().rank(profile, query, safe, len(safe)):
+                    if pid in chosen:
+                        continue
+                    if same(pid) and n_same >= MAX_SAME_NAME:
+                        later.append(pid)
+                        continue
+                    n_same += same(pid)
+                    fill.append(pid)
+                fill = (fill + later)[:want - len(chosen)]
+                picks_raw = list(picks_raw) + [(pid, "같은 종류의 비슷한 상품") for pid in fill]
 
         # 랭커가 무엇을 돌려주든 안전 후보 안에서만, 중복 없이, top_k 까지.
         allowed = {p.product_id: (p, s) for p, s in safe}
@@ -288,7 +366,7 @@ class Recommender:
             picks.append(Pick(pid, p.name, reason, round(s, 4)))
             if len(picks) >= top_k:
                 break
-        return RecommendationResult(profile.user_id, query, picks, excluded, ranker_name, notes)
+        return RecommendationResult(profile.user_id, original, picks, excluded, ranker_name, notes)
 
     def _sale_filter(self, profile: UserProfile, safe, top_k: int, notes: list[str]):
         """판매 상태 필터. 중고는 설정·도메인 확인 후 상위 후보만 실시간 재확인."""

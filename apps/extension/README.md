@@ -116,6 +116,16 @@ npm run preview:sidepanel   # http://localhost:5174/preview.html
 - 확인: 확장 빌드·타입 검사, 모바일 타입 검사·lint, 목업 미리보기 화면, 로컬 실제 API로 회원·비회원 분석·해외/중고 구역·상담 종료·프로필 저장, 실제 Chrome에서 쿠팡·디바이스마트·컴퓨존·모다아울렛 페이지 판별.
 - 남은 것: 백엔드 pytest(DB 통합 테스트)는 이 PC에 pytest가 없어 실행하지 못함. 모바일은 실제 기기 화면 확인 전. 로컬 카탈로그에 식품이 1개뿐이라 식품 페이지는 대부분 "비슷한 상품을 찾지 못했어요"가 나온다(데이터 문제).
 
+## 스크롤 중 Vision AI 직접 전송 (확장·모바일 공통)
+
+- 캡처 시점: 페이지 로드 완료, 탭 전환, 로그인·로그아웃, 상품 추천·AI 실시간 추천 켜고 끄기, 다시 시도 → 기존처럼 백엔드 분석(`POST /analyses`).
+- **스크롤 중**: 성분표를 아직 못 찾은 상품 페이지(식품 `not_found` · 화장품 등 `not_applicable`)에서 스크롤하는 동안 **0.7초마다** 보이는 화면을 캡처해 Vision AI로 바로 보낸다(`/api/v1/vision/init` 한 번 → `/frame` 0, 1, 2 …). 백엔드를 거치지 않는다.
+- **이탈**: 다른 페이지로 이동하거나 탭을 닫으면 진행 중인 세션에 이미지 없이 `is_last_frame: true`를 보내 Vision이 `analysis_unavailable`로 바로 마감하게 한다. 일반 상품은 Vision이 `init`(1단계)에서 세션을 끝내므로 프레임을 보내지 않는다. 성분을 찾아도 Vision 분류가 화장품·일반 상품이면 다시 분석하지 않는다(화면 경고는 식품만).
+- 스크롤이 멈추면(250ms 동안 스크롤 이벤트 없음) 바로 멈추고 보내지 않는다. 페이지당 최대 25장(Vision `MAX_FRAME_LIMIT`도 25여야 함), Vision이 세션을 끝내면(`success`·`analysis_unavailable`) 그 페이지에서는 멈춘다. 연속 3번 실패해도 멈춘다.
+- Vision 세션 id는 그 페이지의 `page_session_id`(백엔드 분석 요청과 같은 값).
+- **결과 반영**: 프레임은 접수(202)만 되므로, 마지막 프레임 뒤 20초까지 1초마다 `GET /api/v1/vision/status/{session_id}`로 확인한다. `success`이고 `ingredients`가 있으면 성분표가 찍힌 **마지막 프레임 이미지로 백엔드 분석을 다시 받는다**(강제 재분석). 백엔드 분석 요청은 성분 목록 필드를 받지 않으므로, 같은 이미지를 다시 보내 백엔드가 성분을 읽고 알레르기 경고·추천을 갱신하게 한다. 같은 주소에서 끝난 스크롤 캡처는 다시 시작하지 않는다.
+- 설정: 확장 `VITE_VISION_BASE_URL`·`VITE_VISION_TOKEN`, 모바일 `EXPO_PUBLIC_VISION_BASE_URL`·`EXPO_PUBLIC_VISION_TOKEN`. 토큰은 로컬 개발용(앱에 넣은 값은 누구나 볼 수 있다). 코드: 확장 `shared/api/vision.ts`·`content/index.tsx`·`background/index.ts`(`streamFrame`), 모바일 `shared/api/vision.ts`·`useScrollFrames.ts`.
+
 ## 목업 데이터 확인 팁
 - 결제 실패 화면: 개발자 도구에서 `kp.mock.paymentFail` 값을 true로 저장(미리보기는 `localStorage.setItem('kp.mock.paymentFail','true')`).
 - 상담 종료 화면: `kp.mock.supportResolved` 값을 true로 저장하면 상담원이 상담을 종료한 상태가 된다.

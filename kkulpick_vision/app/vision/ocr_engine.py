@@ -879,15 +879,6 @@ while ($null -ne ($imgPath = [Console]::In.ReadLine())) {
         category = classify_product_category(title, breadcrumbs, page_context_lines)
         return title, category, breadcrumbs
 
-    def extract_largest_text_as_product_name(self, first_frame_image: np.ndarray) -> Optional[str]:
-        """하위 호환용 래퍼: 개선된 레이아웃 기반 상품명 추출기를 호출합니다."""
-        ocr_items = self.run_ocr(first_frame_image)
-        if not ocr_items:
-            return None
-        h, w = first_frame_image.shape[:2]
-        title, _, _ = self.extract_product_title_and_category(ocr_items, img_width=w, img_height=h)
-        return title
-
     @staticmethod
     def is_ingredient_anchor(text: str) -> int:
         """
@@ -1039,14 +1030,6 @@ while ($null -ne ($imgPath = [Console]::In.ReadLine())) {
     ) -> Tuple[Optional[int], List[str]]:
         anchor_ys, fast_ingredients = self.find_all_anchors_and_initial_ingredients(tiles)
         return (anchor_ys[0] if anchor_ys else None), fast_ingredients
-
-    def find_anchor_y_coordinate(
-        self,
-        tiles: List[Tuple[int, np.ndarray]],
-        anchor_keywords: List[str] = settings.ANCHOR_KEYWORDS,
-    ) -> Optional[int]:
-        anchor_y, _ = self.find_anchor_and_initial_ingredients(tiles, anchor_keywords)
-        return anchor_y
 
     def extract_and_clean_ingredients(self, enhanced_roi: np.ndarray) -> List[str]:
         """

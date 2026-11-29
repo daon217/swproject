@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     # 세션 및 생명주기(Lifecycle) 제어 상수
     SESSION_TTL_SECONDS: int = 1800          # Redis 세션 만료 시간 (30분, OOM 방지)
-    MAX_FRAME_LIMIT: int = 15                # 시나리오 C: 최대 허용 프레임 수 (Hard Timeout = 15장)
+    MAX_FRAME_LIMIT: int = 25                # 시나리오 C: 최대 허용 프레임 수 (Hard Timeout = 25장, 프론트 MAX_FRAMES와 일치)
 
     # OpenCV 전처리 및 ROI 크롭 파라미터
     TILE_MAX_HEIGHT: int = 1600              # 세로로 긴 상세페이지를 분할할 타일 높이(px)

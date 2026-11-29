@@ -248,9 +248,6 @@ async def get_vision_session_status(session_id: str) -> VisionAnalysisResultResp
             detail=f"세션을 찾을 수 없습니다: {session_id}",
         )
 
-    raw_price = session_state.get("price", "")
-    price_val: Optional[int] = int(raw_price) if raw_price.isdigit() else None
-
     raw_product_name = session_state.get("product_name", "")
     product_name_val: Optional[str] = raw_product_name if raw_product_name else None
 
@@ -258,10 +255,6 @@ async def get_vision_session_status(session_id: str) -> VisionAnalysisResultResp
         ingredients_list = json.loads(session_state.get("ingredients", "[]"))
     except Exception:
         ingredients_list = []
-
-    source_of_meta = session_state.get("source_of_meta", "html_crawler")
-    if source_of_meta not in ("html_crawler", "vision_fallback"):
-        source_of_meta = "html_crawler"
 
     current_status = session_state.get("status", "processing")
     if current_status not in ("processing", "success", "analysis_unavailable"):

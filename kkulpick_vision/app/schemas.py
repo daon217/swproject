@@ -12,7 +12,6 @@ from pydantic import BaseModel, Field
 # 1. 공통 Enum/Literal 타입 정의
 # ==============================================================================
 SessionStatusType = Literal["processing", "success", "analysis_unavailable"]
-SourceOfMetaType = Literal["html_crawler", "vision_fallback"]
 
 
 # ==============================================================================

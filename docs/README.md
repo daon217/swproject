@@ -33,7 +33,7 @@
 
 ## 담당 코드
 
-[백엔드·DB](../services/api/README.md) · [관리자 웹 콘솔](../apps/web/README.md) · [확장](../apps/extension/README.md) · [모바일](../apps/mobile/README.md) · [비전 AI](../kkulpick_vision/README.md) · [추천](../services/recommendation/README.md) · [수집](../services/collector/README.md)
+[백엔드·DB](../services/api/README.md). 이 브랜치(`part/소병선-backend`)에는 백엔드·DB 파트만 있습니다. 관리자 웹 콘솔·확장·모바일·비전 AI·추천·수집 코드는 [`maintest`](https://github.com/daon217/swproject/tree/maintest)에 있습니다.
 
 ## 문서 관리 기준
 

@@ -111,4 +111,4 @@ py services/api/dev.py down
 | 상담·관리자·제휴·탈퇴·분석 작업 | [백엔드 업무](../../docs/backend/INDEPENDENT_BACKEND.md) |
 | 백업·복원 검사·장애 진단 | [운영 도구](../../docs/backend/OPERATIONS.md) |
 | 요청·응답 규격 | [API 계약 목록](../../contracts/README.md) |
-| 임베딩 작업자·추천(담당: 추천 파트) | [임베딩 파이프라인](../../docs/embedding-pipeline.md), [추천](../recommendation/README.md) |
+| 임베딩 작업자·추천(담당: 추천 파트) | `maintest`의 `docs/embedding-pipeline.md`, `services/recommendation/README.md` (이 브랜치에는 없음) |

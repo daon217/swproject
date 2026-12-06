@@ -6,7 +6,7 @@ DB 3개는 별도 Alembic 이력으로 관리한다. 한 DB의 마이그레이�
 
 ## 적용 및 사용
 
-저장소 루트 PowerShell에서, 소병선 브랜치의 변경을 받은 뒤 실행한다. 현재 main에는 아직 병합되지 않았을 수 있다.
+저장소 루트 PowerShell에서 실행한다. 기준은 `maintest`이며 `main`에도 반영되어 있다.
 
 ```powershell
 py tools/workspace.py backup

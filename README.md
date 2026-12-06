@@ -45,19 +45,18 @@ API 문서: http://127.0.0.1:8000/docs. 평소에는 `up --scope core`, 종료�
 
 | 담당 | 브랜치 | 코드 위치 |
 | --- | --- | --- |
-| 소병선 — 백엔드·DB·공통 환경·통합 | `part/소병선-backend` (작업: `part/소병선-backend-test`) | `services/api`, `services/dev_runtime`, `infra`, `tools` |
-| 이다온 — 이미지 분석 | `part/이다온-vision` | `services/vision` |
+| 소병선 — 백엔드·DB·공통 환경·통합 | `part/소병선-backend` (백엔드 파일만, 작업: `part/소병선-backend-test`) | `services/api`, `services/dev_runtime`, `infra`, `tools`, `.github` |
+| 이다온 — 이미지 분석(비전 AI) | `part/이다온-vision` | `kkulpick_vision` |
 | 박정우 — 임베딩·추천 | `part/박정우-recommendation` | `services/recommendation` |
 | 최준서 — 수집 | `part/최준서-collector` | `services/collector` |
-| 김호진 — 웹 | `part/김호진-web` | `apps/web` |
-| 서지웅 — 확장 | `part/서지웅-extension` | `apps/extension` |
-| 배정 필요 — 모바일·관리자 | 담당 확정 후 추가 | `apps/mobile`, `apps/admin` |
+| 김호진 — 관리자 웹 콘솔 | `part/김호진-web` | `apps/web` |
+| 서지웅 — 크롬 확장·모바일 앱 | `part/서지웅-extension` | `apps/extension`, `apps/mobile` |
 
 폴더 구분은 모든 영역의 독립 배포를 뜻하지 않습니다. 결제·고객센터·운영 책임자는 별도 배정합니다.
 
 ## 구현 상태와 설계 기준
 
-- 동작(2026-11-27 기준): 독립 PostgreSQL DB 3개(회원·상품·고객센터), 수집 데이터 갱신·상품 조회, 회원·비회원 분석(페이지 주소·화면 캡처 OCR), 문장 임베딩 + pgvector 후보 검색, Claude 추천 순서(키가 있을 때), 알레르기 경고, 모의 구독 결제, 고객센터·제휴·관리자 콘솔·탈퇴, 홈페이지 크롤러 자동 수집.
+- 동작(`maintest` 85fa3bc, 2026-11-29 기준, `main`과 동일): 독립 PostgreSQL DB 3개(회원·상품·고객센터), 수집 데이터 갱신·상품 조회, 회원·비회원 분석(페이지 주소·화면 캡처 OCR), 문장 임베딩 + pgvector 후보 검색, Claude 추천 순서(키가 있을 때), 알레르기 경고, 모의 구독 결제, 고객센터·제휴·관리자 콘솔·탈퇴, 홈페이지 크롤러 자동 수집.
 - 연결된 화면: 확장(미리보기), 모바일 앱(웹 미리보기), 관리자 콘솔(:3000).
 - 미완료: 실제 결제사·정기청구, 비밀번호 재설정 본인 확인, 운영 배포, 실제 Chrome 설치·휴대폰 실기기 검증.
 - 백엔드 사용법은 [백엔드 업무 안내](docs/backend/INDEPENDENT_BACKEND.md), 요청·응답은 [API 계약 목록](contracts/README.md)을 기준으로 합니다.

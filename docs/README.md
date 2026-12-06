@@ -33,7 +33,7 @@
 
 ## 담당 코드
 
-[웹](../apps/web/README.md) · [확장](../apps/extension/README.md) · [모바일](../apps/mobile/README.md) · [관리자](../apps/admin/README.md) · [OCR](../services/vision/README.md) · [추천](../services/recommendation/README.md) · [수집](../services/collector/README.md)
+[백엔드·DB](../services/api/README.md) · [관리자 웹 콘솔](../apps/web/README.md) · [확장](../apps/extension/README.md) · [모바일](../apps/mobile/README.md) · [비전 AI](../kkulpick_vision/README.md) · [추천](../services/recommendation/README.md) · [수집](../services/collector/README.md)
 
 ## 문서 관리 기준
 

@@ -10,4 +10,4 @@
 | 선택 공용 접속 | [team/README.md](team/README.md) | VPN/SSH 게이트웨이·접근 등록·백업 도구 |
 | 선택 NAS 상시 실행 | [nas/README.md](nas/README.md) | Synology Container Manager에서 DB·API(core) 실행 |
 
-회원·고객센터 업무 기능, 실제 수집기·모델 가중치·운영 배포는 별도 구현 범위입니다. 폴더가 존재하거나 연결 검사가 성공했다고 해당 기능이 완성된 것은 아닙니다.
+회원·구독(모의 결제)·고객센터·관리자·분석 작업은 백엔드에 구현되어 있습니다([백엔드 업무](../docs/backend/INDEPENDENT_BACKEND.md)). 실제 결제사 연동과 운영 배포는 범위 밖입니다.
